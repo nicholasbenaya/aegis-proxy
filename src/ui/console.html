@@ -1,0 +1,1295 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("color-scheme");
+        if (saved === "light" || saved === "dark") {
+          document.querySelector('meta[name="color-scheme"]').content = saved;
+        }
+      } catch (_) {}
+    })();
+  </script>
+  <title>AegisProxy Live Telemetry Console</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: light-dark(#F6F7F9, #0D1117);
+      --surface: light-dark(#FFFFFF, #161B22);
+      --surface-subtle: light-dark(#ECEFF4, #1F2630);
+      --border: light-dark(#D0D7E2, #303846);
+      --border-strong: light-dark(#64748B, #8B949E);
+      --ink: light-dark(#0F172A, #F0F3F6);
+      --ink-muted: light-dark(#475569, #9BA5B4);
+      --accent: #1D4ED8;
+      --accent-hover: #1E40AF;
+      --accent-ink: #FFFFFF;
+      --accent-link: light-dark(#1D4ED8, #60A5FA);
+      --ok: light-dark(#15803D, #4ADE80);
+      --warn: light-dark(#B45309, #FBBF24);
+      --err: light-dark(#B91C1C, #F87171);
+      --radius-sm: 4px;
+      --radius-md: 8px;
+      --font-sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      --font-mono: ui-monospace, "Cascadia Mono", Consolas, "Liberation Mono", monospace;
+    }
+
+    :root:has(> head > meta[name="color-scheme"][content="dark"]) {
+      color-scheme: dark;
+    }
+    :root:has(> head > meta[name="color-scheme"][content="light"]) {
+      color-scheme: light;
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html {
+      font-family: var(--font-sans);
+      background: var(--bg);
+      color: var(--ink);
+      line-height: 1.5;
+    }
+
+    body {
+      margin: 0;
+      min-height: 100dvh;
+      overflow-x: clip;
+    }
+
+    :focus-visible {
+      outline: 2px solid var(--accent-link);
+      outline-offset: 2px;
+    }
+
+    .mono {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
+    }
+
+    .container {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 0 clamp(14px, 3vw, 28px) 48px;
+    }
+
+    /* Header */
+    .topbar {
+      border-bottom: 1px solid var(--border);
+      background: var(--surface);
+    }
+
+    .topbar-inner {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 12px clamp(14px, 3vw, 28px);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .brand {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      gap: 10px;
+      min-width: 0;
+    }
+
+    .brand-mark {
+      font-size: clamp(1.15rem, 2.2vw, 1.35rem);
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      margin: 0;
+    }
+
+    .brand-sub {
+      font-size: 0.875rem;
+      color: var(--ink-muted);
+    }
+
+    .header-controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .live-status {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 0.875rem;
+      font-weight: 500;
+      padding: 6px 10px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      background: var(--surface-subtle);
+      color: var(--ink);
+    }
+
+    .status-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      flex-shrink: 0;
+      background: var(--ink-muted);
+    }
+    .status-dot[data-state="live"] { background: var(--ok); }
+    .status-dot[data-state="paused"] { background: var(--warn); }
+    .status-dot[data-state="error"] { background: var(--err); }
+
+    /* Buttons & Inputs */
+    button {
+      font-family: inherit;
+      font-size: 0.875rem;
+      font-weight: 600;
+      min-height: 44px;
+      padding: 0 14px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      color: var(--ink);
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      transition: background-color 120ms ease, border-color 120ms ease;
+    }
+
+    button:hover:not(:disabled) {
+      background: var(--surface-subtle);
+    }
+
+    button:active:not(:disabled) {
+      transform: translateY(1px);
+    }
+
+    button:disabled {
+      opacity: 0.6;
+      cursor: not-allowed;
+    }
+
+    button.btn-primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: var(--accent-ink);
+    }
+
+    button.btn-primary:hover:not(:disabled) {
+      background: var(--accent-hover);
+      border-color: var(--accent-hover);
+    }
+
+    button.btn-warn {
+      border-color: var(--warn);
+      color: var(--warn);
+    }
+
+    button.btn-danger {
+      border-color: var(--err);
+      color: var(--err);
+    }
+
+    /* Theme button label switching without relying solely on JS */
+    .theme-label-dark { display: inline; }
+    .theme-label-light { display: none; }
+
+    @media (prefers-color-scheme: dark) {
+      :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .theme-label-dark {
+        display: none;
+      }
+      :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .theme-label-light {
+        display: inline;
+      }
+    }
+    :root:has(> head > meta[name="color-scheme"][content="dark"]) .theme-label-dark {
+      display: none;
+    }
+    :root:has(> head > meta[name="color-scheme"][content="dark"]) .theme-label-light {
+      display: inline;
+    }
+
+    /* Sections */
+    .section {
+      margin-top: clamp(20px, 3vw, 28px);
+    }
+
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: clamp(16px, 2.5vw, 22px);
+    }
+
+    .section-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 14px;
+    }
+
+    .section-title {
+      font-size: clamp(1rem, 1.8vw, 1.125rem);
+      font-weight: 700;
+      margin: 0;
+      letter-spacing: -0.01em;
+    }
+
+    .section-note {
+      font-size: 0.875rem;
+      color: var(--ink-muted);
+      margin: 0;
+    }
+
+    /* Workbench */
+    .probe-inputs {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      min-width: 0;
+    }
+
+    .field label {
+      font-size: 0.875rem;
+      font-weight: 600;
+      color: var(--ink);
+    }
+
+    .field input {
+      min-height: 44px;
+      padding: 8px 12px;
+      font-family: var(--font-mono);
+      font-size: 0.9375rem;
+      color: var(--ink);
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-sm);
+      width: 100%;
+    }
+
+    .probe-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+
+    .probe-output {
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 12px 14px;
+      font-family: var(--font-mono);
+      font-size: 0.84rem;
+      line-height: 1.55;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      min-height: 88px;
+      max-height: 240px;
+      overflow-y: auto;
+      color: var(--ink);
+    }
+
+    .probe-output[data-state="empty"] {
+      color: var(--ink-muted);
+    }
+
+    .probe-output[data-state="error"] {
+      border-color: var(--err);
+      color: var(--err);
+    }
+
+    /* Operational 2-column split */
+    .ops-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
+      gap: clamp(16px, 2.5vw, 22px);
+    }
+
+    @media (max-width: 860px) {
+      .ops-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .route-block + .route-block {
+      margin-top: 16px;
+      padding-top: 16px;
+      border-top: 1px solid var(--border);
+    }
+
+    .route-heading {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin: 0 0 10px;
+      font-size: 0.9375rem;
+      font-weight: 700;
+    }
+
+    .upstream-list {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .upstream-row {
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 10px 12px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px 12px;
+      background: var(--bg);
+    }
+
+    .upstream-url {
+      font-family: var(--font-mono);
+      font-size: 0.875rem;
+      font-weight: 600;
+      word-break: break-all;
+    }
+
+    .upstream-meta {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      font-size: 0.8125rem;
+    }
+
+    .state-tag {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 7px;
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-sm);
+      font-size: 0.78rem;
+      font-weight: 600;
+      color: var(--ink);
+      background: var(--surface);
+    }
+
+    .state-tag[data-tone="ok"] {
+      border-color: var(--ok);
+      color: var(--ok);
+    }
+    .state-tag[data-tone="warn"] {
+      border-color: var(--warn);
+      color: var(--warn);
+    }
+    .state-tag[data-tone="err"] {
+      border-color: var(--err);
+      color: var(--err);
+    }
+    .state-tag[data-tone="accent"] {
+      border-color: var(--accent-link);
+      color: var(--accent-link);
+    }
+
+    /* Telemetry metrics */
+    .metrics-list {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+      gap: 10px;
+      margin: 0 0 16px;
+    }
+
+    .metric-cell {
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 10px 12px;
+      background: var(--bg);
+      min-width: 0;
+    }
+
+    .metric-label {
+      display: block;
+      font-size: 0.78rem;
+      font-weight: 600;
+      color: var(--ink-muted);
+      margin-bottom: 2px;
+    }
+
+    .metric-value {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 1.25rem;
+      font-weight: 700;
+      color: var(--ink);
+    }
+
+    .metric-value[data-tone="ok"] { color: var(--ok); }
+    .metric-value[data-tone="warn"] { color: var(--warn); }
+    .metric-value[data-tone="err"] { color: var(--err); }
+
+    .config-summary {
+      font-size: 0.84rem;
+      color: var(--ink-muted);
+      margin: 0 0 12px;
+    }
+
+    .buckets-title {
+      font-size: 0.875rem;
+      font-weight: 700;
+      margin: 14px 0 8px;
+    }
+
+    .bucket-list {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .bucket-row {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 8px 10px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      font-size: 0.84rem;
+      background: var(--bg);
+    }
+
+    /* State Banner */
+    .state-box {
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 16px;
+      background: var(--surface-subtle);
+      color: var(--ink-muted);
+      font-size: 0.9rem;
+    }
+
+    .state-box[data-tone="error"] {
+      border-color: var(--err);
+      color: var(--err);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    /* Responsive Table (modern-web-guidance pattern) */
+    .table-wrapper {
+      overflow: auto;
+      max-inline-size: 100%;
+      max-block-size: min(460px, 70dvh);
+      container-type: inline-size;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      background: var(--surface);
+    }
+
+    table {
+      width: 100%;
+      border-collapse: separate;
+      border-spacing: 0;
+      font-size: 0.875rem;
+      --label-1: "Time";
+      --label-2: "Request";
+      --label-3: "Status";
+      --label-4: "Upstream";
+      --label-5: "Latency";
+      --label-6: "Notes";
+    }
+
+    caption {
+      text-align: left;
+      padding: 10px 12px;
+      font-size: 0.84rem;
+      color: var(--ink-muted);
+      border-bottom: 1px solid var(--border);
+      background: var(--surface);
+    }
+
+    thead {
+      position: sticky;
+      inset-block-start: 0;
+      z-index: 2;
+      background: var(--surface-subtle);
+    }
+
+    th, td {
+      text-align: left;
+      padding: 9px 12px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+      white-space: nowrap;
+    }
+
+    thead th {
+      font-weight: 700;
+      color: var(--ink);
+    }
+
+    tbody th {
+      position: sticky;
+      inset-inline-start: 0;
+      z-index: 1;
+      background: var(--surface);
+      font-weight: 500;
+      color: var(--ink-muted);
+    }
+
+    tbody tr:last-child th,
+    tbody tr:last-child td {
+      border-bottom: 0;
+    }
+
+    .path-cell {
+      max-width: 280px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    @container (width < 640px) {
+      table, caption, thead, tbody, tr, th, td {
+        display: block;
+      }
+
+      thead {
+        display: none;
+      }
+
+      tbody tr {
+        border-bottom: 1px solid var(--border-strong);
+        padding: 8px 0;
+      }
+
+      tbody tr:last-child {
+        border-bottom: 0;
+      }
+
+      tbody th {
+        position: static;
+        background: var(--surface-subtle);
+        font-weight: 600;
+        color: var(--ink);
+      }
+
+      th, td {
+        white-space: normal;
+        border-bottom: 0;
+        padding: 4px 12px;
+      }
+
+      .path-cell {
+        max-width: none;
+      }
+
+      td:nth-child(2)::before { content: var(--label-2) ": "; font-weight: 600; color: var(--ink-muted); }
+      td:nth-child(3)::before { content: var(--label-3) ": "; font-weight: 600; color: var(--ink-muted); }
+      td:nth-child(4)::before { content: var(--label-4) ": "; font-weight: 600; color: var(--ink-muted); }
+      td:nth-child(5)::before { content: var(--label-5) ": "; font-weight: 600; color: var(--ink-muted); }
+      td:nth-child(6)::before { content: var(--label-6) ": "; font-weight: 600; color: var(--ink-muted); }
+    }
+
+    .footer-note {
+      margin-top: 24px;
+      font-size: 0.8125rem;
+      color: var(--ink-muted);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .footer-note a {
+      color: var(--accent-link);
+      text-decoration: underline;
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <h1 class="brand-mark">AegisProxy</h1>
+        <span class="brand-sub">Rust L7 Gateway &amp; Live Telemetry Console</span>
+      </div>
+      <div class="header-controls">
+        <div class="live-status" aria-live="polite">
+          <span class="status-dot" id="poll-dot" data-state="live"></span>
+          <span id="poll-label">Connecting</span>
+        </div>
+        <button type="button" id="toggle-poll-btn" aria-pressed="false">Pause Polling</button>
+        <button type="button" id="refresh-btn">Refresh</button>
+        <button type="button" id="theme-toggle-btn">
+          <span class="theme-label-dark">Dark Theme</span>
+          <span class="theme-label-light">Light Theme</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="section panel" aria-labelledby="workbench-title">
+      <div class="section-head">
+        <h2 class="section-title" id="workbench-title">Live Probe Workbench</h2>
+        <p class="section-note">Send real HTTP and SSE traffic through AegisProxy using your chosen API key and token cost.</p>
+      </div>
+
+      <div class="probe-inputs">
+        <div class="field">
+          <label for="api-key-input">API Key (<span class="mono">x-api-key</span>)</label>
+          <input id="api-key-input" type="text" value="demo-client" placeholder="e.g. demo-client" autocomplete="off">
+        </div>
+        <div class="field">
+          <label for="token-cost-input">Token Cost (<span class="mono">x-aegis-tokens</span>)</label>
+          <input id="token-cost-input" type="number" min="1" max="600" step="1" value="1">
+        </div>
+      </div>
+
+      <div class="probe-actions">
+        <button type="button" class="btn-primary" id="btn-rr">Send 6 Round-Robin Requests</button>
+        <button type="button" id="btn-sse">Stream SSE Tokens</button>
+        <button type="button" class="btn-warn" id="btn-ratelimit">Trigger Rate Limit (429)</button>
+        <button type="button" class="btn-danger" id="btn-circuit">Trip Circuit Breaker</button>
+      </div>
+
+      <div class="probe-output" id="probe-output" data-state="empty" role="status" aria-live="polite">No probe run yet. Click an action above to inspect live routing, streaming, rate limiting, or circuit breaker fallback.</div>
+    </section>
+
+    <section class="section ops-grid" aria-label="Upstream pool and gateway telemetry">
+      <div class="panel">
+        <div class="section-head">
+          <h2 class="section-title">Upstream Pool &amp; Circuit Breakers</h2>
+          <p class="section-note" id="cb-config-note">Loading policy</p>
+        </div>
+        <div id="upstreams-container">
+          <div class="state-box">Loading upstream health and circuit states from /_aegis/status...</div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="section-head">
+          <h2 class="section-title">Gateway Telemetry</h2>
+          <span class="section-note mono" id="uptime-label">Uptime: --</span>
+        </div>
+
+        <div class="metrics-list">
+          <div class="metric-cell">
+            <span class="metric-label">Total</span>
+            <span class="metric-value" id="m-total">--</span>
+          </div>
+          <div class="metric-cell">
+            <span class="metric-label">2xx OK</span>
+            <span class="metric-value" data-tone="ok" id="m-2xx">--</span>
+          </div>
+          <div class="metric-cell">
+            <span class="metric-label">429 Limited</span>
+            <span class="metric-value" data-tone="warn" id="m-429">--</span>
+          </div>
+          <div class="metric-cell">
+            <span class="metric-label">5xx Errors</span>
+            <span class="metric-value" data-tone="err" id="m-5xx">--</span>
+          </div>
+          <div class="metric-cell">
+            <span class="metric-label">Fallback Hits</span>
+            <span class="metric-value" id="m-fallback">--</span>
+          </div>
+          <div class="metric-cell">
+            <span class="metric-label">p50 / p95 ms</span>
+            <span class="metric-value" id="m-latency">-- / --</span>
+          </div>
+        </div>
+
+        <p class="config-summary" id="rl-config-note">Rate limit policy: loading...</p>
+
+        <h3 class="buckets-title">Active Rate Limit Buckets</h3>
+        <div id="buckets-container">
+          <div class="state-box">No active client keys yet. Send a probe request to populate bucket quotas.</div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section panel" aria-labelledby="recent-title">
+      <div class="section-head">
+        <h2 class="section-title" id="recent-title">Recent Proxied Requests</h2>
+        <p class="section-note">Latest 50 requests recorded by AegisProxy (control endpoints excluded).</p>
+      </div>
+
+      <div id="recent-state-container">
+        <div class="state-box">Loading recent request log...</div>
+      </div>
+
+      <div tabindex="0" role="region" aria-labelledby="recent-table-caption" class="table-wrapper" id="recent-table-wrapper" hidden>
+        <table>
+          <caption id="recent-table-caption">Recent proxied requests (scroll horizontally or vertically if needed)</caption>
+          <thead>
+            <tr>
+              <th scope="col">Time</th>
+              <th scope="col">Request</th>
+              <th scope="col">Status</th>
+              <th scope="col">Upstream</th>
+              <th scope="col">Latency</th>
+              <th scope="col">Notes</th>
+            </tr>
+          </thead>
+          <tbody id="recent-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <footer class="footer-note">
+      <span>Raw endpoints: <a href="/_aegis/health">/_aegis/health</a> | <a href="/_aegis/status">/_aegis/status</a> | <a href="/_aegis/metrics">/_aegis/metrics</a> | <a href="/_aegis/profile/flamegraph?seconds=3">Flamegraph (3s)</a> | <a href="http://localhost:3000/d/aegis-proxy-main" target="_blank" rel="noopener">Grafana</a></span>
+      <span id="last-updated">Last refresh: --</span>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      var POLL_MS = 3000;
+      var pollTimer = null;
+      var pollingPaused = false;
+      var sseAbort = null;
+      var lastSnapshot = null;
+
+      var metaScheme = document.querySelector('meta[name="color-scheme"]');
+      var pollDot = document.getElementById("poll-dot");
+      var pollLabel = document.getElementById("poll-label");
+      var togglePollBtn = document.getElementById("toggle-poll-btn");
+      var refreshBtn = document.getElementById("refresh-btn");
+      var themeToggleBtn = document.getElementById("theme-toggle-btn");
+
+      var apiKeyInput = document.getElementById("api-key-input");
+      var tokenCostInput = document.getElementById("token-cost-input");
+      var btnRR = document.getElementById("btn-rr");
+      var btnSSE = document.getElementById("btn-sse");
+      var btnRateLimit = document.getElementById("btn-ratelimit");
+      var btnCircuit = document.getElementById("btn-circuit");
+      var probeOutput = document.getElementById("probe-output");
+
+      var upstreamsContainer = document.getElementById("upstreams-container");
+      var cbConfigNote = document.getElementById("cb-config-note");
+      var rlConfigNote = document.getElementById("rl-config-note");
+      var uptimeLabel = document.getElementById("uptime-label");
+      var bucketsContainer = document.getElementById("buckets-container");
+
+      var mTotal = document.getElementById("m-total");
+      var m2xx = document.getElementById("m-2xx");
+      var m429 = document.getElementById("m-429");
+      var m5xx = document.getElementById("m-5xx");
+      var mFallback = document.getElementById("m-fallback");
+      var mLatency = document.getElementById("m-latency");
+
+      var recentStateContainer = document.getElementById("recent-state-container");
+      var recentTableWrapper = document.getElementById("recent-table-wrapper");
+      var recentTbody = document.getElementById("recent-tbody");
+      var lastUpdated = document.getElementById("last-updated");
+
+      /* Theme toggle: 2-state persistent override following system preference by default */
+      var osDarkQuery = window.matchMedia("(prefers-color-scheme: dark)");
+
+      function currentRenderedScheme() {
+        if (metaScheme.content === "dark" || metaScheme.content === "light") {
+          return metaScheme.content;
+        }
+        return osDarkQuery.matches ? "dark" : "light";
+      }
+
+      themeToggleBtn.addEventListener("click", function () {
+        var systemScheme = osDarkQuery.matches ? "dark" : "light";
+        var target = currentRenderedScheme() === "dark" ? "light" : "dark";
+        if (target === systemScheme) {
+          metaScheme.content = "light dark";
+          try { localStorage.removeItem("color-scheme"); } catch (_) {}
+        } else {
+          metaScheme.content = target;
+          try { localStorage.setItem("color-scheme", target); } catch (_) {}
+        }
+      });
+
+      window.addEventListener("storage", function (ev) {
+        if (ev.key === "color-scheme") {
+          metaScheme.content = (ev.newValue === "dark" || ev.newValue === "light")
+            ? ev.newValue
+            : "light dark";
+        }
+      });
+
+      function escapeHtml(text) {
+        return String(text)
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;");
+      }
+
+      function formatTime(ms) {
+        var d = new Date(ms);
+        return d.toLocaleTimeString([], { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" });
+      }
+
+      function formatUptime(secs) {
+        if (secs < 60) return secs + "s";
+        var m = Math.floor(secs / 60);
+        var s = secs % 60;
+        if (m < 60) return m + "m " + s + "s";
+        var h = Math.floor(m / 60);
+        return h + "h " + (m % 60) + "m";
+      }
+
+      function getProbeHeaders() {
+        var key = apiKeyInput.value.trim() || "demo-client";
+        var rawTokens = parseInt(tokenCostInput.value, 10);
+        var tokens = Number.isFinite(rawTokens) && rawTokens > 0 ? String(rawTokens) : "1";
+        return {
+          "x-api-key": key,
+          "x-aegis-tokens": tokens
+        };
+      }
+
+      function setProbeText(state, text) {
+        probeOutput.dataset.state = state;
+        probeOutput.textContent = text;
+      }
+
+      function setPollState(state, text) {
+        pollDot.dataset.state = state;
+        pollLabel.textContent = text;
+      }
+
+      function makeTag(label, tone) {
+        var span = document.createElement("span");
+        span.className = "state-tag";
+        if (tone) span.dataset.tone = tone;
+        span.textContent = label;
+        return span;
+      }
+
+      function renderUpstreamRow(u) {
+        var li = document.createElement("li");
+        li.className = "upstream-row";
+
+        var urlEl = document.createElement("span");
+        urlEl.className = "upstream-url";
+        urlEl.textContent = u.url;
+        li.appendChild(urlEl);
+
+        var meta = document.createElement("div");
+        meta.className = "upstream-meta";
+        if (u.is_fallback) {
+          meta.appendChild(makeTag("Fallback", "accent"));
+        }
+        meta.appendChild(makeTag(u.healthy ? "Healthy" : "Unhealthy", u.healthy ? "ok" : "err"));
+
+        var cbLabel = u.circuit === "open"
+          ? "Circuit Open"
+          : (u.circuit === "half_open" ? "Circuit Half-Open" : "Circuit Closed");
+        var cbTone = u.circuit === "open" ? "err" : (u.circuit === "half_open" ? "warn" : "ok");
+        meta.appendChild(makeTag(cbLabel, cbTone));
+
+        var counts = document.createElement("span");
+        counts.className = "mono";
+        counts.style.color = "var(--ink-muted)";
+        counts.textContent = "req " + u.total_requests + " | err " + u.total_errors + " | streak " + u.consecutive_failures;
+        meta.appendChild(counts);
+
+        li.appendChild(meta);
+        return li;
+      }
+
+      function renderSnapshot(snap) {
+        lastSnapshot = snap;
+
+        uptimeLabel.textContent = "Uptime: " + formatUptime(snap.uptime_secs);
+        mTotal.textContent = String(snap.total_requests);
+        m2xx.textContent = String(snap.total_2xx);
+        m429.textContent = String(snap.total_429);
+        m5xx.textContent = String(snap.total_5xx);
+        mFallback.textContent = String(snap.total_fallback);
+
+        var p50 = snap.p50_ms === null || snap.p50_ms === undefined ? "--" : snap.p50_ms.toFixed(2);
+        var p95 = snap.p95_ms === null || snap.p95_ms === undefined ? "--" : snap.p95_ms.toFixed(2);
+        mLatency.textContent = p50 + " / " + p95;
+
+        var cb = snap.circuit_breaker_config;
+        cbConfigNote.textContent = "Trip after " + cb.failure_threshold + " failures, cooldown " + cb.cooldown_secs + "s";
+
+        var rl = snap.rate_limit_config;
+        rlConfigNote.textContent = "Policy: " + rl.requests_per_sec + " req/s (burst " + rl.burst + "), " + rl.tokens_per_min + " LLM tokens/min per key";
+
+        /* Upstreams */
+        upstreamsContainer.innerHTML = "";
+        if (!snap.routes || snap.routes.length === 0) {
+          var emptyUp = document.createElement("div");
+          emptyUp.className = "state-box";
+          emptyUp.textContent = "No routes configured in config.toml.";
+          upstreamsContainer.appendChild(emptyUp);
+        } else {
+          snap.routes.forEach(function (route) {
+            var block = document.createElement("div");
+            block.className = "route-block";
+
+            var heading = document.createElement("p");
+            heading.className = "route-heading";
+            heading.innerHTML = "<span class=\"mono\">" + escapeHtml(route.prefix) + "</span>"
+              + "<span style=\"font-weight:500;color:var(--ink-muted);font-size:0.84rem;\">"
+              + route.upstreams.length + " primary" + (route.fallback ? " + 1 fallback" : "")
+              + "</span>";
+            block.appendChild(heading);
+
+            var list = document.createElement("ul");
+            list.className = "upstream-list";
+            route.upstreams.forEach(function (u) { list.appendChild(renderUpstreamRow(u)); });
+            if (route.fallback) {
+              list.appendChild(renderUpstreamRow(route.fallback));
+            }
+            block.appendChild(list);
+            upstreamsContainer.appendChild(block);
+          });
+        }
+
+        /* Rate limit buckets */
+        bucketsContainer.innerHTML = "";
+        if (!snap.rate_buckets || snap.rate_buckets.length === 0) {
+          var emptyB = document.createElement("div");
+          emptyB.className = "state-box";
+          emptyB.textContent = "No active client keys yet. Send a probe request to inspect remaining quota.";
+          bucketsContainer.appendChild(emptyB);
+        } else {
+          var ul = document.createElement("ul");
+          ul.className = "bucket-list";
+          snap.rate_buckets.forEach(function (b) {
+            var li = document.createElement("li");
+            li.className = "bucket-row";
+            var k = document.createElement("span");
+            k.className = "mono";
+            k.textContent = b.key;
+            var q = document.createElement("span");
+            q.className = "mono";
+            q.style.color = "var(--ink-muted)";
+            q.textContent = b.remaining_req + " req | " + b.remaining_tokens + " tokens left";
+            li.appendChild(k);
+            li.appendChild(q);
+            ul.appendChild(li);
+          });
+          bucketsContainer.appendChild(ul);
+        }
+
+        /* Recent requests table */
+        if (!snap.recent_requests || snap.recent_requests.length === 0) {
+          recentTableWrapper.hidden = true;
+          recentStateContainer.hidden = false;
+          recentStateContainer.innerHTML = "<div class=\"state-box\">No proxied requests yet. Use the Live Probe Workbench above to send traffic.</div>";
+        } else {
+          recentStateContainer.hidden = true;
+          recentTableWrapper.hidden = false;
+          recentTbody.innerHTML = "";
+          snap.recent_requests.forEach(function (r) {
+            var tr = document.createElement("tr");
+
+            var thTime = document.createElement("th");
+            thTime.scope = "row";
+            thTime.className = "mono";
+            thTime.textContent = formatTime(r.timestamp_ms);
+            tr.appendChild(thTime);
+
+            var tdReq = document.createElement("td");
+            tdReq.className = "mono path-cell";
+            tdReq.title = r.method + " " + r.path;
+            tdReq.textContent = r.method + " " + r.path;
+            tr.appendChild(tdReq);
+
+            var tdStatus = document.createElement("td");
+            var stTone = r.status === 429 ? "warn" : (r.status >= 500 ? "err" : (r.status >= 200 && r.status < 300 ? "ok" : ""));
+            var stTag = makeTag(String(r.status), stTone);
+            stTag.classList.add("mono");
+            tdStatus.appendChild(stTag);
+            tr.appendChild(tdStatus);
+
+            var tdUp = document.createElement("td");
+            tdUp.className = "mono";
+            tdUp.textContent = r.upstream;
+            tr.appendChild(tdUp);
+
+            var tdLat = document.createElement("td");
+            tdLat.className = "mono";
+            tdLat.textContent = r.latency_ms.toFixed(2) + " ms";
+            tr.appendChild(tdLat);
+
+            var tdNotes = document.createElement("td");
+            var notes = [];
+            if (r.is_sse) notes.push("SSE");
+            if (r.used_fallback) notes.push("Fallback");
+            if (r.rate_limited) notes.push("Rate Limited");
+            tdNotes.textContent = notes.length > 0 ? notes.join(", ") : "-";
+            tr.appendChild(tdNotes);
+
+            recentTbody.appendChild(tr);
+          });
+        }
+
+        lastUpdated.textContent = "Last refresh: " + formatTime(Date.now());
+      }
+
+      async function fetchStatus() {
+        try {
+          var res = await fetch("/_aegis/status", { cache: "no-store" });
+          if (!res.ok) {
+            throw new Error("HTTP " + res.status);
+          }
+          var snap = await res.json();
+          renderSnapshot(snap);
+          setPollState(pollingPaused ? "paused" : "live", pollingPaused ? "Polling paused" : "Polling live (3s)");
+        } catch (err) {
+          setPollState("error", "Status error");
+          var msg = "Failed to load /_aegis/status (" + err.message + "). Verify AegisProxy is running and retry.";
+          recentTableWrapper.hidden = true;
+          recentStateContainer.hidden = false;
+          recentStateContainer.innerHTML = "";
+          var box = document.createElement("div");
+          box.className = "state-box";
+          box.dataset.tone = "error";
+          var txt = document.createElement("span");
+          txt.textContent = msg;
+          var retry = document.createElement("button");
+          retry.type = "button";
+          retry.textContent = "Retry";
+          retry.addEventListener("click", fetchStatus);
+          box.appendChild(txt);
+          box.appendChild(retry);
+          recentStateContainer.appendChild(box);
+        }
+      }
+
+      function startPolling() {
+        if (pollTimer) clearInterval(pollTimer);
+        pollTimer = setInterval(function () {
+          if (!pollingPaused) fetchStatus();
+        }, POLL_MS);
+      }
+
+      togglePollBtn.addEventListener("click", function () {
+        pollingPaused = !pollingPaused;
+        togglePollBtn.textContent = pollingPaused ? "Resume Polling" : "Pause Polling";
+        togglePollBtn.setAttribute("aria-pressed", String(pollingPaused));
+        setPollState(pollingPaused ? "paused" : "live", pollingPaused ? "Polling paused" : "Polling live (3s)");
+      });
+
+      refreshBtn.addEventListener("click", function () {
+        fetchStatus();
+      });
+
+      /* Probe 1: 6 Round-Robin requests */
+      btnRR.addEventListener("click", async function () {
+        btnRR.disabled = true;
+        var headers = getProbeHeaders();
+        var lines = ["Sending 6 requests to GET /api/v1/ping (key=" + headers["x-api-key"] + ", tokens=" + headers["x-aegis-tokens"] + ")..."];
+        setProbeText("loading", lines.join("\n"));
+
+        try {
+          for (var i = 1; i <= 6; i++) {
+            var res = await fetch("/api/v1/ping", { headers: headers, cache: "no-store" });
+            var up = res.headers.get("x-aegis-upstream") || "-";
+            var lat = res.headers.get("x-aegis-latency-ms") || "-";
+            var fb = res.headers.get("x-aegis-fallback") === "true" ? " [fallback]" : "";
+            var rem = res.headers.get("x-ratelimit-remaining-requests") || "-";
+            lines.push("#" + i + " HTTP " + res.status + " -> " + up + fb + " (" + lat + " ms, rem_req=" + rem + ")");
+            setProbeText("loading", lines.join("\n"));
+          }
+          setProbeText("done", lines.join("\n"));
+        } catch (err) {
+          lines.push("Error: " + err.message);
+          setProbeText("error", lines.join("\n"));
+        } finally {
+          btnRR.disabled = false;
+          fetchStatus();
+        }
+      });
+
+      /* Probe 2: Live SSE streaming */
+      btnSSE.addEventListener("click", async function () {
+        if (sseAbort) {
+          sseAbort.abort();
+          return;
+        }
+        sseAbort = new AbortController();
+        btnSSE.textContent = "Stop SSE Stream";
+        var headers = getProbeHeaders();
+        var t0 = performance.now();
+        var lines = ["Opening SSE stream GET /api/v1/stream?chunks=6&interval=220..."];
+        setProbeText("loading", lines.join("\n"));
+
+        try {
+          var res = await fetch("/api/v1/stream?chunks=6&interval=220", {
+            headers: headers,
+            signal: sseAbort.signal,
+            cache: "no-store"
+          });
+          if (!res.ok) {
+            var errBody = await res.text();
+            lines.push("Stream rejected: HTTP " + res.status + " " + errBody);
+            setProbeText("error", lines.join("\n"));
+            return;
+          }
+          var up = res.headers.get("x-aegis-upstream") || "-";
+          var fb = res.headers.get("x-aegis-fallback") === "true" ? " [fallback]" : "";
+          lines.push("Connected to " + up + fb + " (content-type=" + (res.headers.get("content-type") || "-") + ")");
+          setProbeText("loading", lines.join("\n"));
+
+          var reader = res.body.getReader();
+          var decoder = new TextDecoder();
+          var buffer = "";
+          while (true) {
+            var chunk = await reader.read();
+            if (chunk.done) break;
+            buffer += decoder.decode(chunk.value, { stream: true });
+            var events = buffer.split("\n\n");
+            buffer = events.pop() || "";
+            events.forEach(function (rawEvent) {
+              var dataLine = rawEvent.split("\n").find(function (l) { return l.startsWith("data:"); });
+              if (dataLine) {
+                var elapsed = Math.round(performance.now() - t0);
+                lines.push("+" + elapsed + "ms " + dataLine.trim());
+              }
+            });
+            setProbeText("loading", lines.join("\n"));
+          }
+          lines.push("Stream complete in " + Math.round(performance.now() - t0) + "ms.");
+          setProbeText("done", lines.join("\n"));
+        } catch (err) {
+          if (err.name === "AbortError") {
+            lines.push("Stream stopped by user.");
+            setProbeText("done", lines.join("\n"));
+          } else {
+            lines.push("Stream error: " + err.message);
+            setProbeText("error", lines.join("\n"));
+          }
+        } finally {
+          sseAbort = null;
+          btnSSE.textContent = "Stream SSE Tokens";
+          fetchStatus();
+        }
+      });
+
+      /* Probe 3: Trigger Rate Limit (429) */
+      btnRateLimit.addEventListener("click", async function () {
+        btnRateLimit.disabled = true;
+        var baseHeaders = getProbeHeaders();
+        var burstTarget = lastSnapshot ? Math.max(15, lastSnapshot.rate_limit_config.burst + 3) : 15;
+        var lines = ["Firing " + burstTarget + " parallel requests with key=" + baseHeaders["x-api-key"] + " (tokens=" + baseHeaders["x-aegis-tokens"] + ")..."];
+        setProbeText("loading", lines.join("\n"));
+
+        try {
+          var promises = [];
+          for (var i = 0; i < burstTarget; i++) {
+            promises.push(fetch("/api/v1/ping", { headers: baseHeaders, cache: "no-store" }));
+          }
+          var responses = await Promise.all(promises);
+          var okCount = 0;
+          var limitedCount = 0;
+          var sample429 = null;
+          for (var j = 0; j < responses.length; j++) {
+            var r = responses[j];
+            if (r.status === 429) {
+              limitedCount++;
+              if (!sample429) {
+                var body = await r.json().catch(function () { return {}; });
+                sample429 = "retry_after=" + (r.headers.get("retry-after") || body.retry_after_secs || "?") + "s, reason=" + (body.reason || "unknown");
+              }
+            } else if (r.status >= 200 && r.status < 300) {
+              okCount++;
+            }
+          }
+          lines.push("Result: " + okCount + " allowed (2xx), " + limitedCount + " rejected (429).");
+          if (sample429) {
+            lines.push("Sample 429 response: " + sample429);
+          } else {
+            lines.push("No 429 triggered. Lower wait time or raise Token Cost above tokens_per_min and retry.");
+          }
+          setProbeText("done", lines.join("\n"));
+        } catch (err) {
+          lines.push("Error: " + err.message);
+          setProbeText("error", lines.join("\n"));
+        } finally {
+          btnRateLimit.disabled = false;
+          fetchStatus();
+        }
+      });
+
+      /* Probe 4: Trip Circuit Breaker and verify fallback */
+      btnCircuit.addEventListener("click", async function () {
+        btnCircuit.disabled = true;
+        var cbThreshold = lastSnapshot ? lastSnapshot.circuit_breaker_config.failure_threshold : 3;
+        var primaryCount = (lastSnapshot && lastSnapshot.routes && lastSnapshot.routes[0])
+          ? lastSnapshot.routes[0].upstreams.length
+          : 2;
+        var failCalls = cbThreshold * primaryCount;
+        var probeKey = "circuit-probe-" + Date.now();
+        var lines = ["Sending " + failCalls + " requests to GET /api/v1/fail (isolated key=" + probeKey + ") to trip primary circuits..."];
+        setProbeText("loading", lines.join("\n"));
+
+        try {
+          for (var i = 1; i <= failCalls; i++) {
+            var r = await fetch("/api/v1/fail", { headers: { "x-api-key": probeKey, "x-aegis-tokens": "1" }, cache: "no-store" });
+            var up = r.headers.get("x-aegis-upstream") || "-";
+            lines.push("fail #" + i + ": HTTP " + r.status + " from " + up);
+            setProbeText("loading", lines.join("\n"));
+          }
+          var check = await fetch("/api/v1/ping", { headers: { "x-api-key": probeKey, "x-aegis-tokens": "1" }, cache: "no-store" });
+          var checkUp = check.headers.get("x-aegis-upstream") || "-";
+          var isFb = check.headers.get("x-aegis-fallback") === "true";
+          lines.push("Verification GET /api/v1/ping -> HTTP " + check.status + " from " + checkUp + (isFb ? " (FALLBACK ACTIVE)" : " (primary)"));
+          setProbeText("done", lines.join("\n"));
+        } catch (err) {
+          lines.push("Error: " + err.message);
+          setProbeText("error", lines.join("\n"));
+        } finally {
+          btnCircuit.disabled = false;
+          fetchStatus();
+        }
+      });
+
+      fetchStatus();
+      startPolling();
+    })();
+  </script>
+</body>
+</html>
