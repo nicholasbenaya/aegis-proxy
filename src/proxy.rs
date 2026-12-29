@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http_body_util::combinators::BoxBody;
-use http_body_util::{BodyExt, Full};
-use hyper::body::Incoming;
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
+use hyper::body::{Body as _, Incoming};
 use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode, Uri};
 use hyper_util::client::legacy::connect::HttpConnector;
@@ -19,8 +19,10 @@ use serde::Serialize;
 use tracing::{info, warn};
 
 use crate::circuit::UpstreamCircuit;
-use crate::config::{CircuitBreakerConfig, HealthCheckConfig, ProxyConfig, RateLimitConfig};
-use crate::limiter::RateLimiter;
+use crate::config::{
+    CircuitBreakerConfig, HealthCheckConfig, LimitsConfig, ProxyConfig, RateLimitConfig,
+};
+use crate::limiter::{redact_key, RateLimiter};
 use crate::telemetry::{RequestLogEntry, RouteStatusSnapshot, Telemetry};
 
 pub type ProxyBody = BoxBody<Bytes, hyper::Error>;
@@ -73,6 +75,7 @@ impl RouteRuntime {
 
         self.fallback
             .as_ref()
+            .filter(|fb| fb.is_routable(now))
             .map(|fb| (Arc::clone(fb), true))
     }
 
@@ -85,6 +88,38 @@ impl RouteRuntime {
     }
 }
 
+struct CircuitAttempt<'a> {
+    circuit: &'a UpstreamCircuit,
+    completed: bool,
+}
+
+impl<'a> CircuitAttempt<'a> {
+    fn new(circuit: &'a UpstreamCircuit) -> Self {
+        Self {
+            circuit,
+            completed: false,
+        }
+    }
+
+    fn record_success(&mut self) {
+        self.completed = true;
+        self.circuit.record_success();
+    }
+
+    fn record_failure(&mut self, now: Instant) {
+        self.completed = true;
+        self.circuit.record_failure(now);
+    }
+}
+
+impl Drop for CircuitAttempt<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.circuit.cancel_probe_if_pending();
+        }
+    }
+}
+
 pub struct ProxyState {
     routes: Vec<RouteRuntime>,
     client: ProxyClient,
@@ -93,6 +128,7 @@ pub struct ProxyState {
     rate_limit_config: RateLimitConfig,
     circuit_breaker_config: CircuitBreakerConfig,
     health_check_config: HealthCheckConfig,
+    limits_config: LimitsConfig,
 }
 
 impl ProxyState {
@@ -141,11 +177,23 @@ impl ProxyState {
             rate_limit_config: config.rate_limit.clone(),
             circuit_breaker_config: config.circuit_breaker.clone(),
             health_check_config: config.health_check.clone(),
+            limits_config: config.limits.clone(),
         }
     }
 
     fn match_route(&self, path: &str) -> Option<&RouteRuntime> {
         self.routes.iter().find(|r| matches_prefix(path, &r.prefix))
+    }
+
+    fn route_snapshots(&self, now: Instant) -> Vec<RouteStatusSnapshot> {
+        self.routes
+            .iter()
+            .map(|r| RouteStatusSnapshot {
+                prefix: r.prefix.clone(),
+                upstreams: r.upstreams.iter().map(|u| u.snapshot(now)).collect(),
+                fallback: r.fallback.as_ref().map(|fb| fb.snapshot(now)),
+            })
+            .collect()
     }
 }
 
@@ -153,39 +201,45 @@ pub fn spawn_health_checker(state: Arc<ProxyState>) -> tokio::task::JoinHandle<(
     tokio::spawn(async move {
         let interval_dur = Duration::from_secs(state.health_check_config.interval_secs);
         let timeout_dur = Duration::from_millis(state.health_check_config.timeout_ms);
-        let probe_path = state.health_check_config.path.clone();
+        let probe_path = Arc::new(state.health_check_config.path.clone());
         let probe_client: ProxyClient = Client::builder(TokioExecutor::new()).build_http();
         let mut interval = tokio::time::interval(interval_dur);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
             interval.tick().await;
+            let mut handles = Vec::new();
             for route in &state.routes {
                 for circuit in route.all_circuits() {
-                    let uri: Uri = match format!("{}{probe_path}", circuit.url).parse() {
-                        Ok(u) => u,
-                        Err(_) => {
+                    let client = probe_client.clone();
+                    let path = Arc::clone(&probe_path);
+                    handles.push(tokio::spawn(async move {
+                        let Ok(uri) = format!("{}{}", circuit.url, path.as_str()).parse::<Uri>()
+                        else {
                             circuit.set_health(false);
-                            continue;
-                        }
-                    };
-                    let req = match Request::builder()
-                        .method(Method::GET)
-                        .uri(uri)
-                        .body(full_body(Bytes::new()))
-                    {
-                        Ok(r) => r,
-                        Err(_) => {
+                            return;
+                        };
+                        let Ok(req) = Request::builder()
+                            .method(Method::GET)
+                            .uri(uri)
+                            .body(full_body(Bytes::new()))
+                        else {
                             circuit.set_health(false);
-                            continue;
-                        }
-                    };
+                            return;
+                        };
 
-                    let is_ok = match tokio::time::timeout(timeout_dur, probe_client.request(req)).await {
-                        Ok(Ok(resp)) => resp.status().is_success(),
-                        _ => false,
-                    };
-                    circuit.set_health(is_ok);
+                        let is_ok = match tokio::time::timeout(timeout_dur, client.request(req))
+                            .await
+                        {
+                            Ok(Ok(resp)) => resp.status().is_success(),
+                            _ => false,
+                        };
+                        circuit.set_health(is_ok);
+                    }));
                 }
+            }
+            for handle in handles {
+                let _ = handle.await;
             }
         }
     })
@@ -344,6 +398,9 @@ async fn handle_flamegraph(_seconds: u64) -> Response<ProxyBody> {
 
 fn append_forwarded_for(headers: &mut HeaderMap, remote_addr: SocketAddr) {
     let ip = remote_addr.ip().to_string();
+    if let Ok(real_ip) = HeaderValue::from_str(&ip) {
+        headers.insert(HeaderName::from_static("x-real-ip"), real_ip);
+    }
     let new_value = match headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
         Some(existing) if !existing.is_empty() => format!("{existing}, {ip}"),
         _ => ip,
@@ -353,23 +410,70 @@ fn append_forwarded_for(headers: &mut HeaderMap, remote_addr: SocketAddr) {
     }
 }
 
-fn extract_rate_key(headers: &HeaderMap, remote_addr: SocketAddr) -> String {
-    headers
-        .get("x-api-key")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| remote_addr.ip().to_string())
+fn extract_rate_key(
+    headers: &HeaderMap,
+    remote_addr: SocketAddr,
+    max_bytes: usize,
+) -> Result<String, &'static str> {
+    let Some(raw) = headers.get("x-api-key") else {
+        return Ok(remote_addr.ip().to_string());
+    };
+    let s = raw
+        .to_str()
+        .map_err(|_| "x-api-key must contain valid ASCII characters")?;
+    let trimmed = s.trim();
+    if trimmed.len() > max_bytes {
+        return Err("x-api-key exceeds max_api_key_bytes");
+    }
+    if trimmed.is_empty() {
+        Ok(remote_addr.ip().to_string())
+    } else {
+        Ok(trimmed.to_owned())
+    }
 }
 
-fn extract_token_cost(headers: &HeaderMap) -> u32 {
-    headers
-        .get("x-aegis-tokens")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(1)
+fn extract_token_cost(headers: &HeaderMap) -> Result<u32, &'static str> {
+    let Some(raw) = headers.get("x-aegis-tokens") else {
+        return Ok(1);
+    };
+    let s = raw
+        .to_str()
+        .map_err(|_| "x-aegis-tokens must be a positive 32-bit integer")?;
+    let cost = s
+        .trim()
+        .parse::<u32>()
+        .map_err(|_| "x-aegis-tokens must be a positive 32-bit integer")?;
+    if cost == 0 {
+        return Err("x-aegis-tokens must be >= 1");
+    }
+    Ok(cost)
+}
+
+fn validate_content_length(headers: &HeaderMap, max_body_bytes: usize) -> Result<(), (StatusCode, &'static str)> {
+    let mut content_len: Option<u64> = None;
+    for val in headers.get_all(header::CONTENT_LENGTH) {
+        let parsed = val
+            .to_str()
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok());
+        match (content_len, parsed) {
+            (_, None) => return Err((StatusCode::BAD_REQUEST, "invalid content-length header")),
+            (Some(prev), Some(curr)) if prev != curr => {
+                return Err((StatusCode::BAD_REQUEST, "conflicting content-length headers"));
+            }
+            (None, Some(curr)) => content_len = Some(curr),
+            _ => {}
+        }
+    }
+    if let Some(len) = content_len {
+        if len > max_body_bytes as u64 {
+            return Err((
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "request body exceeds max_body_bytes",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn set_ratelimit_headers(headers: &mut HeaderMap, remaining_req: u32, remaining_tokens: u32) {
@@ -424,35 +528,18 @@ pub async fn handle_request(
 
     if method == Method::GET && path == "/_aegis/status" {
         let now = Instant::now();
-        let routes = state
-            .routes
-            .iter()
-            .map(|r| RouteStatusSnapshot {
-                prefix: r.prefix.clone(),
-                upstreams: r.upstreams.iter().map(|u| u.snapshot(now)).collect(),
-                fallback: r.fallback.as_ref().map(|fb| fb.snapshot(now)),
-            })
-            .collect();
         let snapshot = state.telemetry.snapshot(
             state.rate_limit_config.clone(),
             state.circuit_breaker_config.clone(),
             state.limiter.snapshot(now),
-            routes,
+            state.route_snapshots(now),
         );
         return Ok(json_response(StatusCode::OK, &snapshot));
     }
 
     if method == Method::GET && path == "/_aegis/metrics" {
         let now = Instant::now();
-        let routes: Vec<RouteStatusSnapshot> = state
-            .routes
-            .iter()
-            .map(|r| RouteStatusSnapshot {
-                prefix: r.prefix.clone(),
-                upstreams: r.upstreams.iter().map(|u| u.snapshot(now)).collect(),
-                fallback: r.fallback.as_ref().map(|fb| fb.snapshot(now)),
-            })
-            .collect();
+        let routes = state.route_snapshots(now);
         let body = state.telemetry.render_prometheus(&routes);
         return Ok(Response::builder()
             .status(StatusCode::OK)
@@ -474,6 +561,14 @@ pub async fn handle_request(
         return Ok(Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+            .header(header::CACHE_CONTROL, "no-store")
+            .header("x-content-type-options", "nosniff")
+            .header("x-frame-options", "DENY")
+            .header("referrer-policy", "no-referrer")
+            .header(
+                "content-security-policy",
+                "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+            )
             .body(full_body(Bytes::from_static(CONSOLE_HTML.as_bytes())))
             .expect("static html response"));
     }
@@ -488,8 +583,42 @@ pub async fn handle_request(
         ));
     };
 
-    let rate_key = extract_rate_key(req.headers(), remote_addr);
-    let token_cost = extract_token_cost(req.headers());
+    let rate_key = match extract_rate_key(
+        req.headers(),
+        remote_addr,
+        state.limits_config.max_api_key_bytes,
+    ) {
+        Ok(k) => k,
+        Err(msg) => {
+            return Ok(json_response(
+                StatusCode::BAD_REQUEST,
+                &serde_json::json!({ "error": msg }),
+            ));
+        }
+    };
+
+    let token_cost = match extract_token_cost(req.headers()) {
+        Ok(c) => c,
+        Err(msg) => {
+            return Ok(json_response(
+                StatusCode::BAD_REQUEST,
+                &serde_json::json!({ "error": msg }),
+            ));
+        }
+    };
+
+    if let Err((status, msg)) =
+        validate_content_length(req.headers(), state.limits_config.max_body_bytes)
+    {
+        return Ok(json_response(
+            status,
+            &serde_json::json!({
+                "error": msg,
+                "max_body_bytes": state.limits_config.max_body_bytes,
+            }),
+        ));
+    }
+
     let decision = state.limiter.check(&rate_key, token_cost, started);
     if !decision.allowed {
         let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -511,7 +640,7 @@ pub async fn handle_request(
             &serde_json::json!({
                 "error": "rate limit exceeded",
                 "reason": reason,
-                "key": rate_key,
+                "key": redact_key(&rate_key),
                 "retry_after_secs": decision.retry_after_secs,
             }),
         );
@@ -525,6 +654,38 @@ pub async fn handle_request(
         );
         return Ok(resp);
     }
+
+    let timeout_dur = Duration::from_millis(state.limits_config.upstream_timeout_ms);
+    let max_body = state.limits_config.max_body_bytes;
+    let (mut parts, body) = req.into_parts();
+    let outbound_body = if body.size_hint().upper() == Some(0) {
+        full_body(Bytes::new())
+    } else {
+        match tokio::time::timeout(timeout_dur, Limited::new(body, max_body).collect()).await {
+            Ok(Ok(collected)) => full_body(collected.to_bytes()),
+            Ok(Err(err)) => {
+                if err.downcast_ref::<LengthLimitError>().is_some() {
+                    return Ok(json_response(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        &serde_json::json!({
+                            "error": "request body exceeds max_body_bytes",
+                            "max_body_bytes": max_body,
+                        }),
+                    ));
+                }
+                return Ok(json_response(
+                    StatusCode::BAD_REQUEST,
+                    &serde_json::json!({ "error": "failed to read request body" }),
+                ));
+            }
+            Err(_) => {
+                return Ok(json_response(
+                    StatusCode::REQUEST_TIMEOUT,
+                    &serde_json::json!({ "error": "request body read timed out" }),
+                ));
+            }
+        }
+    };
 
     let Some((circuit, used_fallback)) = route.pick_upstream(started) else {
         let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -548,10 +709,12 @@ pub async fn handle_request(
         ));
     };
 
+    let mut attempt = CircuitAttempt::new(&circuit);
     let upstream = circuit.url.clone();
     let upstream_uri: Uri = match format!("{upstream}{path_and_query}").parse() {
         Ok(uri) => uri,
         Err(_) => {
+            attempt.record_failure(Instant::now());
             return Ok(json_response(
                 StatusCode::BAD_GATEWAY,
                 &serde_json::json!({
@@ -562,24 +725,23 @@ pub async fn handle_request(
         }
     };
 
-    let (mut parts, body) = req.into_parts();
     parts.uri = upstream_uri;
     strip_hop_by_hop_headers(&mut parts.headers);
     // Let Hyper populate the Host header from the target upstream URI.
     parts.headers.remove(header::HOST);
     append_forwarded_for(&mut parts.headers, remote_addr);
 
-    let upstream_req = Request::from_parts(parts, body.boxed());
+    let upstream_req = Request::from_parts(parts, outbound_body);
 
-    match state.client.request(upstream_req).await {
-        Ok(upstream_resp) => {
+    match tokio::time::timeout(timeout_dur, state.client.request(upstream_req)).await {
+        Ok(Ok(upstream_resp)) => {
             let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
             let status = upstream_resp.status();
 
             if status.is_server_error() {
-                circuit.record_failure(Instant::now());
+                attempt.record_failure(Instant::now());
             } else {
-                circuit.record_success();
+                attempt.record_success();
             }
 
             let (mut resp_parts, resp_body) = upstream_resp.into_parts();
@@ -646,9 +808,9 @@ pub async fn handle_request(
 
             Ok(Response::from_parts(resp_parts, resp_body.boxed()))
         }
-        Err(err) => {
+        Ok(Err(err)) => {
             let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
-            circuit.record_failure(Instant::now());
+            attempt.record_failure(Instant::now());
             state.telemetry.record(RequestLogEntry {
                 timestamp_ms: Telemetry::now_ms(),
                 method: method.to_string(),
@@ -673,6 +835,42 @@ pub async fn handle_request(
                 StatusCode::BAD_GATEWAY,
                 &serde_json::json!({
                     "error": "bad gateway",
+                    "upstream": upstream,
+                }),
+            );
+            set_ratelimit_headers(
+                resp.headers_mut(),
+                decision.remaining_req,
+                decision.remaining_tokens,
+            );
+            Ok(resp)
+        }
+        Err(_) => {
+            let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
+            attempt.record_failure(Instant::now());
+            state.telemetry.record(RequestLogEntry {
+                timestamp_ms: Telemetry::now_ms(),
+                method: method.to_string(),
+                path: path_and_query.clone(),
+                status: StatusCode::GATEWAY_TIMEOUT.as_u16(),
+                upstream: upstream.clone(),
+                latency_ms,
+                rate_limited: false,
+                used_fallback,
+                is_sse: false,
+            });
+            warn!(
+                method = %method,
+                path = %path_and_query,
+                upstream = %upstream,
+                fallback = used_fallback,
+                latency_ms = (latency_ms * 100.0).round() / 100.0,
+                "upstream request timed out"
+            );
+            let mut resp = json_response(
+                StatusCode::GATEWAY_TIMEOUT,
+                &serde_json::json!({
+                    "error": "gateway timeout",
                     "upstream": upstream,
                 }),
             );
@@ -795,6 +993,7 @@ mod tests {
             },
             circuit_breaker: CircuitBreakerConfig::default(),
             health_check: HealthCheckConfig::default(),
+            limits: LimitsConfig::default(),
             routes: vec![RouteConfig {
                 prefix: "/api/v1".to_string(),
                 upstreams,
@@ -954,6 +1153,7 @@ mod tests {
             },
             circuit_breaker: CircuitBreakerConfig::default(),
             health_check: HealthCheckConfig::default(),
+            limits: LimitsConfig::default(),
             routes: vec![RouteConfig {
                 prefix: "/api/v1".to_string(),
                 upstreams: vec![up_a],
@@ -999,6 +1199,7 @@ mod tests {
             },
             circuit_breaker: CircuitBreakerConfig::default(),
             health_check: HealthCheckConfig::default(),
+            limits: LimitsConfig::default(),
             routes: vec![RouteConfig {
                 prefix: "/api/v1".to_string(),
                 upstreams: vec![up_a],
@@ -1042,6 +1243,7 @@ mod tests {
                 cooldown_secs: 60,
             },
             health_check: HealthCheckConfig::default(),
+            limits: LimitsConfig::default(),
             routes: vec![RouteConfig {
                 prefix: "/api/v1".to_string(),
                 upstreams: vec![up_a],
@@ -1160,5 +1362,290 @@ mod tests {
 
         h_p.abort();
         h_a.abort();
+    }
+
+    #[tokio::test]
+    async fn open_fallback_returns_503_instead_of_routing_to_dead_fallback() {
+        let (up_a, h_a) = spawn_mock_upstream("primary-a").await;
+        let (fb, h_fb) = spawn_mock_upstream("fallback-node").await;
+        let config = ProxyConfig {
+            listen_addr: "127.0.0.1:0".to_string(),
+            rate_limit: RateLimitConfig {
+                requests_per_sec: 100.0,
+                burst: 100,
+                tokens_per_min: 10_000,
+            },
+            circuit_breaker: CircuitBreakerConfig {
+                failure_threshold: 1,
+                cooldown_secs: 60,
+            },
+            health_check: HealthCheckConfig::default(),
+            limits: LimitsConfig::default(),
+            routes: vec![RouteConfig {
+                prefix: "/api/v1".to_string(),
+                upstreams: vec![up_a],
+                fallback_upstream: Some(fb),
+            }],
+        };
+        let (proxy, h_p) = spawn_proxy_with_config(config).await;
+
+        // First /fail trips primary-a; second /fail trips fallback-node.
+        assert_eq!(
+            send_req(Method::GET, &format!("{proxy}/api/v1/fail"), None)
+                .await
+                .0,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(
+            send_req(Method::GET, &format!("{proxy}/api/v1/fail"), None)
+                .await
+                .0,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+
+        let (status, _, json) = send_req(Method::GET, &format!("{proxy}/api/v1/ping"), None).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(json["error"], "no healthy upstream available");
+
+        h_p.abort();
+        h_a.abort();
+        h_fb.abort();
+    }
+
+    #[tokio::test]
+    async fn status_and_429_redact_raw_api_keys() {
+        let (up_a, h_a) = spawn_mock_upstream("upstream-a").await;
+        let config = ProxyConfig {
+            listen_addr: "127.0.0.1:0".to_string(),
+            rate_limit: RateLimitConfig {
+                requests_per_sec: 1.0,
+                burst: 1,
+                tokens_per_min: 100,
+            },
+            circuit_breaker: CircuitBreakerConfig::default(),
+            health_check: HealthCheckConfig::default(),
+            limits: LimitsConfig::default(),
+            routes: vec![RouteConfig {
+                prefix: "/api/v1".to_string(),
+                upstreams: vec![up_a],
+                fallback_upstream: None,
+            }],
+        };
+        let (proxy, h_p) = spawn_proxy_with_config(config).await;
+
+        let raw_secret = "sk-live-top-secret-prod-998877";
+        let key_hdr = [("x-api-key", raw_secret)];
+        assert_eq!(
+            send_req_with_headers(Method::GET, &format!("{proxy}/api/v1/ping"), None, &key_hdr)
+                .await
+                .0,
+            StatusCode::OK
+        );
+
+        let (st_429, _, body_429) =
+            send_req_with_headers(Method::GET, &format!("{proxy}/api/v1/ping"), None, &key_hdr)
+                .await;
+        assert_eq!(st_429, StatusCode::TOO_MANY_REQUESTS);
+        let body_429_str = String::from_utf8(body_429.to_vec()).expect("utf8 429");
+        assert!(!body_429_str.contains(raw_secret));
+        assert!(body_429_str.contains("sk***#"));
+
+        let (st_status, _, status_bytes) =
+            send_req_with_headers(Method::GET, &format!("{proxy}/_aegis/status"), None, &[]).await;
+        assert_eq!(st_status, StatusCode::OK);
+        let status_str = String::from_utf8(status_bytes.to_vec()).expect("utf8 status");
+        assert!(!status_str.contains(raw_secret));
+        assert!(status_str.contains("sk***#"));
+
+        h_p.abort();
+        h_a.abort();
+    }
+
+    #[tokio::test]
+    async fn rejects_hostile_headers_oversized_bodies_and_hardens_ui_headers() {
+        let (up_a, h_a) = spawn_mock_upstream("upstream-a").await;
+        let config = ProxyConfig {
+            listen_addr: "127.0.0.1:0".to_string(),
+            rate_limit: RateLimitConfig {
+                requests_per_sec: 100.0,
+                burst: 100,
+                tokens_per_min: 10_000,
+            },
+            circuit_breaker: CircuitBreakerConfig::default(),
+            health_check: HealthCheckConfig::default(),
+            limits: LimitsConfig {
+                max_body_bytes: 32,
+                upstream_timeout_ms: 2_000,
+                max_connections: 64,
+                max_api_key_bytes: 32,
+            },
+            routes: vec![RouteConfig {
+                prefix: "/api/v1".to_string(),
+                upstreams: vec![up_a],
+                fallback_upstream: None,
+            }],
+        };
+        let (proxy, h_p) = spawn_proxy_with_config(config).await;
+
+        for bad_tok in ["0", "-5", "9999999999999", "NaN"] {
+            let (st, _, _) = send_req_with_headers(
+                Method::GET,
+                &format!("{proxy}/api/v1/ping"),
+                None,
+                &[("x-aegis-tokens", bad_tok)],
+            )
+            .await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400 for {bad_tok}");
+        }
+
+        let long_key = "k".repeat(64);
+        let (st_key, _, _) = send_req_with_headers(
+            Method::GET,
+            &format!("{proxy}/api/v1/ping"),
+            None,
+            &[("x-api-key", long_key.as_str())],
+        )
+        .await;
+        assert_eq!(st_key, StatusCode::BAD_REQUEST);
+
+        let huge_payload = "x".repeat(64);
+        let (st_body, _, _) = send_req_with_headers(
+            Method::POST,
+            &format!("{proxy}/api/v1/echo"),
+            Some(&huge_payload),
+            &[],
+        )
+        .await;
+        assert_eq!(st_body, StatusCode::PAYLOAD_TOO_LARGE);
+
+        let (ui_st, ui_headers, ui_bytes) =
+            send_req_with_headers(Method::GET, &format!("{proxy}/_aegis/ui"), None, &[]).await;
+        assert_eq!(ui_st, StatusCode::OK);
+        assert_eq!(
+            ui_headers.get("x-frame-options").and_then(|v| v.to_str().ok()),
+            Some("DENY")
+        );
+        assert_eq!(
+            ui_headers
+                .get("x-content-type-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert!(ui_headers.contains_key("content-security-policy"));
+        let html = String::from_utf8(ui_bytes.to_vec()).expect("utf8 html");
+        assert!(!html.contains("innerHTML"));
+        assert!(!html.contains('\u{2014}'));
+
+        h_p.abort();
+        h_a.abort();
+    }
+
+    #[tokio::test]
+    async fn upstream_timeout_returns_504_and_trips_circuit_to_fallback() {
+        let hung_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind hung");
+        let hung_addr = hung_listener.local_addr().expect("hung addr");
+        let h_hung = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = hung_listener.accept().await {
+                held.push(stream);
+            }
+        });
+
+        let (fb, h_fb) = spawn_mock_upstream("fallback-fast").await;
+        let config = ProxyConfig {
+            listen_addr: "127.0.0.1:0".to_string(),
+            rate_limit: RateLimitConfig {
+                requests_per_sec: 100.0,
+                burst: 100,
+                tokens_per_min: 10_000,
+            },
+            circuit_breaker: CircuitBreakerConfig {
+                failure_threshold: 1,
+                cooldown_secs: 60,
+            },
+            health_check: HealthCheckConfig::default(),
+            limits: LimitsConfig {
+                max_body_bytes: 1024,
+                upstream_timeout_ms: 120,
+                max_connections: 64,
+                max_api_key_bytes: 64,
+            },
+            routes: vec![RouteConfig {
+                prefix: "/api/v1".to_string(),
+                upstreams: vec![format!("http://{hung_addr}")],
+                fallback_upstream: Some(fb),
+            }],
+        };
+        let (proxy, h_p) = spawn_proxy_with_config(config).await;
+
+        let (st1, _, json1) = send_req(Method::GET, &format!("{proxy}/api/v1/ping"), None).await;
+        assert_eq!(st1, StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(json1["error"], "gateway timeout");
+
+        let (st2, headers2, json2) =
+            send_req(Method::GET, &format!("{proxy}/api/v1/ping"), None).await;
+        assert_eq!(st2, StatusCode::OK);
+        assert_eq!(json2["server"], "fallback-fast");
+        assert_eq!(
+            headers2.get("x-aegis-fallback").and_then(|v| v.to_str().ok()),
+            Some("true")
+        );
+
+        h_p.abort();
+        h_hung.abort();
+        h_fb.abort();
+    }
+
+    #[tokio::test]
+    async fn strips_custom_hop_by_hop_headers_and_overwrites_spoofed_real_ip() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind inspector");
+        let addr = listener.local_addr().expect("inspector addr");
+        let h_up = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let io = TokioIo::new(stream);
+                tokio::spawn(async move {
+                    let svc = service_fn(|req: Request<Incoming>| async move {
+                        let has_secret_hop = req.headers().contains_key("x-secret-hop");
+                        let real_ip = req
+                            .headers()
+                            .get("x-real-ip")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_string();
+                        let resp = serde_json::json!({
+                            "has_secret_hop": has_secret_hop,
+                            "real_ip": real_ip,
+                        });
+                        Ok::<_, Infallible>(json_response(StatusCode::OK, &resp))
+                    });
+                    let _ = Builder::new(TokioExecutor::new())
+                        .serve_connection(io, svc)
+                        .await;
+                });
+            }
+        });
+
+        let (proxy, h_p) = spawn_proxy(vec![format!("http://{addr}")]).await;
+        let (st, _, bytes) = send_req_with_headers(
+            Method::GET,
+            &format!("{proxy}/api/v1/inspect"),
+            None,
+            &[
+                ("connection", "keep-alive, x-secret-hop"),
+                ("x-secret-hop", "must-not-forward"),
+                ("x-real-ip", "203.0.113.99"),
+            ],
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let json: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(json["has_secret_hop"], false);
+        assert_eq!(json["real_ip"], "127.0.0.1");
+
+        h_p.abort();
+        h_up.abort();
     }
 }

@@ -39,6 +39,7 @@ pub struct RouteStatusSnapshot {
 #[derive(Debug, Clone, Serialize)]
 pub struct TelemetrySnapshot {
     pub uptime_secs: u64,
+    pub flamegraph_supported: bool,
     pub total_requests: u64,
     pub total_2xx: u64,
     pub total_429: u64,
@@ -58,6 +59,8 @@ pub struct Telemetry {
     started_at: Instant,
     total_requests: AtomicU64,
     total_2xx: AtomicU64,
+    total_3xx: AtomicU64,
+    total_4xx: AtomicU64,
     total_429: AtomicU64,
     total_5xx: AtomicU64,
     total_fallback: AtomicU64,
@@ -75,6 +78,8 @@ impl Telemetry {
             started_at: Instant::now(),
             total_requests: AtomicU64::new(0),
             total_2xx: AtomicU64::new(0),
+            total_3xx: AtomicU64::new(0),
+            total_4xx: AtomicU64::new(0),
             total_429: AtomicU64::new(0),
             total_5xx: AtomicU64::new(0),
             total_fallback: AtomicU64::new(0),
@@ -93,8 +98,12 @@ impl Telemetry {
         self.total_requests.fetch_add(1, Ordering::Relaxed);
         if (200..300).contains(&entry.status) {
             self.total_2xx.fetch_add(1, Ordering::Relaxed);
+        } else if (300..400).contains(&entry.status) {
+            self.total_3xx.fetch_add(1, Ordering::Relaxed);
         } else if entry.status == 429 {
             self.total_429.fetch_add(1, Ordering::Relaxed);
+        } else if (400..500).contains(&entry.status) {
+            self.total_4xx.fetch_add(1, Ordering::Relaxed);
         } else if entry.status >= 500 {
             self.total_5xx.fetch_add(1, Ordering::Relaxed);
         }
@@ -164,6 +173,7 @@ impl Telemetry {
 
         TelemetrySnapshot {
             uptime_secs: self.started_at.elapsed().as_secs(),
+            flamegraph_supported: cfg!(unix),
             total_requests: self.total_requests.load(Ordering::Relaxed),
             total_2xx: self.total_2xx.load(Ordering::Relaxed),
             total_429: self.total_429.load(Ordering::Relaxed),
@@ -197,6 +207,16 @@ impl Telemetry {
             out,
             "aegis_responses_total{{status_class=\"2xx\"}} {}",
             self.total_2xx.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "aegis_responses_total{{status_class=\"3xx\"}} {}",
+            self.total_3xx.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "aegis_responses_total{{status_class=\"4xx\"}} {}",
+            self.total_4xx.load(Ordering::Relaxed)
         );
         let _ = writeln!(
             out,
@@ -297,7 +317,7 @@ impl Telemetry {
             cumulative += self.hist_buckets[idx].load(Ordering::Relaxed);
             let _ = writeln!(out, "aegis_request_duration_ms_bucket{{le=\"{bound}\"}} {cumulative}");
         }
-        let count = self.hist_count.load(Ordering::Relaxed);
+        let count = self.hist_count.load(Ordering::Relaxed).max(cumulative);
         let sum_ms = self.hist_sum_micros.load(Ordering::Relaxed) as f64 / 1000.0;
         let _ = writeln!(out, "aegis_request_duration_ms_bucket{{le=\"+Inf\"}} {count}");
         let _ = writeln!(out, "aegis_request_duration_ms_sum {sum_ms:.3}");

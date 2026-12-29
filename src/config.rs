@@ -13,10 +13,13 @@ pub struct ProxyConfig {
     pub circuit_breaker: CircuitBreakerConfig,
     #[serde(default)]
     pub health_check: HealthCheckConfig,
+    #[serde(default)]
+    pub limits: LimitsConfig,
     pub routes: Vec<RouteConfig>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
 pub struct RateLimitConfig {
     pub requests_per_sec: f64,
     pub burst: u32,
@@ -34,6 +37,7 @@ impl Default for RateLimitConfig {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
 pub struct CircuitBreakerConfig {
     pub failure_threshold: u32,
     pub cooldown_secs: u64,
@@ -49,6 +53,7 @@ impl Default for CircuitBreakerConfig {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
 pub struct HealthCheckConfig {
     pub interval_secs: u64,
     pub timeout_ms: u64,
@@ -61,6 +66,26 @@ impl Default for HealthCheckConfig {
             interval_secs: 5,
             timeout_ms: 1500,
             path: "/health".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct LimitsConfig {
+    pub max_body_bytes: usize,
+    pub upstream_timeout_ms: u64,
+    pub max_connections: usize,
+    pub max_api_key_bytes: usize,
+}
+
+impl Default for LimitsConfig {
+    fn default() -> Self {
+        Self {
+            max_body_bytes: 10 * 1024 * 1024,
+            upstream_timeout_ms: 15_000,
+            max_connections: 4_096,
+            max_api_key_bytes: 256,
         }
     }
 }
@@ -78,13 +103,18 @@ fn validate_upstream_uri(upstream: &str) -> Result<(), String> {
         .parse()
         .map_err(|e| format!("invalid upstream URI '{upstream}': {e}"))?;
     let scheme = uri.scheme_str().unwrap_or("");
-    if scheme != "http" && scheme != "https" {
+    if scheme != "http" {
         return Err(format!(
-            "upstream URI '{upstream}' must use http or https scheme"
+            "upstream URI '{upstream}' must use http scheme (TLS upstreams are not enabled)"
         ));
     }
     if uri.authority().is_none() {
         return Err(format!("upstream URI '{upstream}' must include a host"));
+    }
+    if uri.path_and_query().and_then(|pq| pq.query()).is_some() {
+        return Err(format!(
+            "upstream URI '{upstream}' must not include a query string"
+        ));
     }
     Ok(())
 }
@@ -131,6 +161,19 @@ impl ProxyConfig {
         }
         if self.health_check.path.is_empty() || !self.health_check.path.starts_with('/') {
             return Err("health_check.path must be non-empty and start with '/'".to_string());
+        }
+
+        if self.limits.max_body_bytes == 0 {
+            return Err("limits.max_body_bytes must be > 0".to_string());
+        }
+        if self.limits.upstream_timeout_ms == 0 {
+            return Err("limits.upstream_timeout_ms must be > 0".to_string());
+        }
+        if self.limits.max_connections == 0 {
+            return Err("limits.max_connections must be > 0".to_string());
+        }
+        if self.limits.max_api_key_bytes == 0 {
+            return Err("limits.max_api_key_bytes must be > 0".to_string());
         }
 
         if self.routes.is_empty() {
@@ -192,6 +235,7 @@ upstreams = ["http://127.0.0.1:9001", "http://127.0.0.1:9002"]
             rate_limit: RateLimitConfig::default(),
             circuit_breaker: CircuitBreakerConfig::default(),
             health_check: HealthCheckConfig::default(),
+            limits: LimitsConfig::default(),
             routes: vec![RouteConfig {
                 prefix: "/api".to_string(),
                 upstreams: vec![],
@@ -209,6 +253,7 @@ upstreams = ["http://127.0.0.1:9001", "http://127.0.0.1:9002"]
             rate_limit: RateLimitConfig::default(),
             circuit_breaker: CircuitBreakerConfig::default(),
             health_check: HealthCheckConfig::default(),
+            limits: LimitsConfig::default(),
             routes: vec![RouteConfig {
                 prefix: "api/v1".to_string(),
                 upstreams: vec!["http://127.0.0.1:9001".to_string()],
@@ -226,6 +271,7 @@ upstreams = ["http://127.0.0.1:9001", "http://127.0.0.1:9002"]
             rate_limit: RateLimitConfig::default(),
             circuit_breaker: CircuitBreakerConfig::default(),
             health_check: HealthCheckConfig::default(),
+            limits: LimitsConfig::default(),
             routes: vec![RouteConfig {
                 prefix: "/api".to_string(),
                 upstreams: vec!["ftp://127.0.0.1:21".to_string()],
@@ -233,7 +279,27 @@ upstreams = ["http://127.0.0.1:9001", "http://127.0.0.1:9002"]
             }],
         };
         let err = cfg.validate().unwrap_err();
-        assert!(err.contains("http or https"));
+        assert!(err.contains("http scheme"));
+    }
+
+    #[test]
+    fn rejects_https_and_query_upstream_uris() {
+        let mut cfg = ProxyConfig {
+            listen_addr: "127.0.0.1:8080".to_string(),
+            rate_limit: RateLimitConfig::default(),
+            circuit_breaker: CircuitBreakerConfig::default(),
+            health_check: HealthCheckConfig::default(),
+            limits: LimitsConfig::default(),
+            routes: vec![RouteConfig {
+                prefix: "/api".to_string(),
+                upstreams: vec!["https://api.example.com".to_string()],
+                fallback_upstream: None,
+            }],
+        };
+        assert!(cfg.validate().unwrap_err().contains("http scheme"));
+
+        cfg.routes[0].upstreams = vec!["http://127.0.0.1:9001/base?bad=1".to_string()];
+        assert!(cfg.validate().unwrap_err().contains("query string"));
     }
 
     #[test]
@@ -247,6 +313,7 @@ upstreams = ["http://127.0.0.1:9001", "http://127.0.0.1:9002"]
             },
             circuit_breaker: CircuitBreakerConfig::default(),
             health_check: HealthCheckConfig::default(),
+            limits: LimitsConfig::default(),
             routes: vec![RouteConfig {
                 prefix: "/api".to_string(),
                 upstreams: vec!["http://127.0.0.1:9001".to_string()],
@@ -264,7 +331,19 @@ upstreams = ["http://127.0.0.1:9001", "http://127.0.0.1:9002"]
         assert!(cfg.validate().unwrap_err().contains("health_check.path"));
 
         cfg.health_check = HealthCheckConfig::default();
+        cfg.limits.max_body_bytes = 0;
+        assert!(cfg.validate().unwrap_err().contains("max_body_bytes"));
+
+        cfg.limits = LimitsConfig::default();
         cfg.routes[0].fallback_upstream = Some("ftp://bad".to_string());
-        assert!(cfg.validate().unwrap_err().contains("http or https"));
+        assert!(cfg.validate().unwrap_err().contains("http scheme"));
+    }
+
+    #[test]
+    fn repository_configs_parse_and_validate_cleanly() {
+        for path in ["config.toml", "config.local.toml", "benchmarks/config.bench.toml"] {
+            let cfg = ProxyConfig::from_file(path).unwrap_or_else(|e| panic!("{path}: {e}"));
+            assert!(!cfg.routes.is_empty());
+        }
     }
 }

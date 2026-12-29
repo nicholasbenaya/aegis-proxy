@@ -15,7 +15,7 @@ pub enum CircuitStatus {
 enum CircuitState {
     Closed,
     Open { opened_at: Instant },
-    HalfOpen,
+    HalfOpen { probe_in_flight: bool },
 }
 
 struct Inner {
@@ -70,16 +70,33 @@ impl UpstreamCircuit {
         if !inner.healthy {
             return false;
         }
-        match inner.state {
-            CircuitState::Closed | CircuitState::HalfOpen => true,
+        match &mut inner.state {
+            CircuitState::Closed => true,
+            CircuitState::HalfOpen { probe_in_flight } => {
+                if *probe_in_flight {
+                    false
+                } else {
+                    *probe_in_flight = true;
+                    true
+                }
+            }
             CircuitState::Open { opened_at } => {
-                if now.saturating_duration_since(opened_at) >= self.cooldown {
-                    inner.state = CircuitState::HalfOpen;
+                if now.saturating_duration_since(*opened_at) >= self.cooldown {
+                    inner.state = CircuitState::HalfOpen {
+                        probe_in_flight: true,
+                    };
                     true
                 } else {
                     false
                 }
             }
+        }
+    }
+
+    pub fn cancel_probe_if_pending(&self) {
+        let mut inner = self.inner.lock().expect("circuit mutex poisoned");
+        if let CircuitState::HalfOpen { probe_in_flight } = &mut inner.state {
+            *probe_in_flight = false;
         }
     }
 
@@ -97,7 +114,7 @@ impl UpstreamCircuit {
         inner.consecutive_failures += 1;
 
         match inner.state {
-            CircuitState::HalfOpen => {
+            CircuitState::HalfOpen { .. } => {
                 inner.state = CircuitState::Open { opened_at: now };
             }
             CircuitState::Closed if inner.consecutive_failures >= self.failure_threshold => {
@@ -116,7 +133,7 @@ impl UpstreamCircuit {
         let inner = self.inner.lock().expect("circuit mutex poisoned");
         let circuit = match inner.state {
             CircuitState::Closed => CircuitStatus::Closed,
-            CircuitState::HalfOpen => CircuitStatus::HalfOpen,
+            CircuitState::HalfOpen { .. } => CircuitStatus::HalfOpen,
             CircuitState::Open { opened_at } => {
                 if now.saturating_duration_since(opened_at) >= self.cooldown {
                     CircuitStatus::HalfOpen
@@ -178,5 +195,23 @@ mod tests {
         cb.record_failure(t_probe);
         assert_eq!(cb.snapshot(t_probe).circuit, CircuitStatus::Open);
         assert!(!cb.is_routable(t_probe));
+    }
+
+    #[test]
+    fn half_open_gates_single_probe_and_recovers_if_cancelled() {
+        let cb = UpstreamCircuit::new("http://up:9001".to_string(), false, 1, Duration::from_secs(1));
+        let t0 = Instant::now();
+
+        cb.record_failure(t0);
+        let t_probe = t0 + Duration::from_secs(2);
+        assert!(cb.is_routable(t_probe));
+        assert!(!cb.is_routable(t_probe));
+
+        cb.cancel_probe_if_pending();
+        assert!(cb.is_routable(t_probe));
+        assert!(!cb.is_routable(t_probe));
+
+        cb.record_success();
+        assert!(cb.is_routable(t_probe));
     }
 }

@@ -267,7 +267,7 @@
     /* Workbench */
     .probe-inputs {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr));
       gap: 12px;
       margin-bottom: 14px;
     }
@@ -428,7 +428,7 @@
     /* Telemetry metrics */
     .metrics-list {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(min(100%, 120px), 1fr));
       gap: 10px;
       margin: 0 0 16px;
     }
@@ -492,6 +492,16 @@
       border-radius: var(--radius-sm);
       font-size: 0.84rem;
       background: var(--bg);
+    }
+
+    .bucket-key {
+      word-break: break-all;
+    }
+
+    .route-count {
+      font-weight: 500;
+      color: var(--ink-muted);
+      font-size: 0.84rem;
     }
 
     /* State Banner */
@@ -635,13 +645,43 @@
       color: var(--ink-muted);
       display: flex;
       flex-wrap: wrap;
+      align-items: center;
       justify-content: space-between;
+      gap: 12px;
+    }
+
+    .footer-links {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
       gap: 8px;
     }
 
-    .footer-note a {
+    .footer-links a,
+    .footer-badge {
+      display: inline-flex;
+      align-items: center;
+      min-height: 44px;
+      padding: 0 12px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      background: var(--surface);
+      font-family: var(--font-mono);
+      font-size: 0.8125rem;
+    }
+
+    .footer-links a {
       color: var(--accent-link);
       text-decoration: underline;
+    }
+
+    .footer-links a:hover {
+      background: var(--surface-subtle);
+    }
+
+    .footer-badge {
+      background: var(--surface-subtle);
+      color: var(--ink-muted);
     }
   </style>
 </head>
@@ -777,7 +817,13 @@
     </section>
 
     <footer class="footer-note">
-      <span>Raw endpoints: <a href="/_aegis/health">/_aegis/health</a> | <a href="/_aegis/status">/_aegis/status</a> | <a href="/_aegis/metrics">/_aegis/metrics</a> | <a href="/_aegis/profile/flamegraph?seconds=3">Flamegraph (3s)</a> | <a href="http://localhost:3000/d/aegis-proxy-main" target="_blank" rel="noopener">Grafana</a></span>
+      <div class="footer-links" aria-label="Built-in gateway endpoints">
+        <a href="/_aegis/health">/_aegis/health</a>
+        <a href="/_aegis/status">/_aegis/status</a>
+        <a href="/_aegis/metrics">/_aegis/metrics</a>
+        <a href="/_aegis/profile/flamegraph?seconds=3" id="flamegraph-link">Flamegraph (3s)</a>
+        <span class="footer-badge" id="flamegraph-unavailable" hidden>Flamegraph: Linux builds only</span>
+      </div>
       <span id="last-updated">Last refresh: --</span>
     </footer>
   </main>
@@ -821,6 +867,8 @@
       var recentStateContainer = document.getElementById("recent-state-container");
       var recentTableWrapper = document.getElementById("recent-table-wrapper");
       var recentTbody = document.getElementById("recent-tbody");
+      var flamegraphLink = document.getElementById("flamegraph-link");
+      var flamegraphUnavailable = document.getElementById("flamegraph-unavailable");
       var lastUpdated = document.getElementById("last-updated");
 
       /* Theme toggle: 2-state persistent override following system preference by default */
@@ -853,14 +901,6 @@
         }
       });
 
-      function escapeHtml(text) {
-        return String(text)
-          .replace(/&/g, "&amp;")
-          .replace(/</g, "&lt;")
-          .replace(/>/g, "&gt;")
-          .replace(/"/g, "&quot;");
-      }
-
       function formatTime(ms) {
         var d = new Date(ms);
         return d.toLocaleTimeString([], { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" });
@@ -873,6 +913,33 @@
         if (m < 60) return m + "m " + s + "s";
         var h = Math.floor(m / 60);
         return h + "h " + (m % 60) + "m";
+      }
+
+      function routeUrl(suffix) {
+        var prefix = (lastSnapshot && lastSnapshot.routes && lastSnapshot.routes[0] && lastSnapshot.routes[0].prefix)
+          ? lastSnapshot.routes[0].prefix
+          : "/api/v1";
+        if (prefix === "/") return suffix;
+        return prefix.replace(/\/+$/, "") + suffix;
+      }
+
+      function makeStateBox(message, isError) {
+        var box = document.createElement("div");
+        box.className = "state-box";
+        if (isError) {
+          box.dataset.tone = "error";
+          var txt = document.createElement("span");
+          txt.textContent = message;
+          var retry = document.createElement("button");
+          retry.type = "button";
+          retry.textContent = "Retry";
+          retry.addEventListener("click", fetchStatus);
+          box.appendChild(txt);
+          box.appendChild(retry);
+        } else {
+          box.textContent = message;
+        }
+        return box;
       }
 
       function getProbeHeaders() {
@@ -954,25 +1021,35 @@
 
         var rl = snap.rate_limit_config;
         rlConfigNote.textContent = "Policy: " + rl.requests_per_sec + " req/s (burst " + rl.burst + "), " + rl.tokens_per_min + " LLM tokens/min per key";
+        tokenCostInput.max = String(Math.max(1000, rl.tokens_per_min * 2));
+
+        if (snap.flamegraph_supported === false) {
+          flamegraphLink.hidden = true;
+          flamegraphUnavailable.hidden = false;
+        } else {
+          flamegraphLink.hidden = false;
+          flamegraphUnavailable.hidden = true;
+        }
 
         /* Upstreams */
-        upstreamsContainer.innerHTML = "";
         if (!snap.routes || snap.routes.length === 0) {
-          var emptyUp = document.createElement("div");
-          emptyUp.className = "state-box";
-          emptyUp.textContent = "No routes configured in config.toml.";
-          upstreamsContainer.appendChild(emptyUp);
+          upstreamsContainer.replaceChildren(makeStateBox("No routes configured in config.toml.", false));
         } else {
+          var routeNodes = [];
           snap.routes.forEach(function (route) {
             var block = document.createElement("div");
             block.className = "route-block";
 
             var heading = document.createElement("p");
             heading.className = "route-heading";
-            heading.innerHTML = "<span class=\"mono\">" + escapeHtml(route.prefix) + "</span>"
-              + "<span style=\"font-weight:500;color:var(--ink-muted);font-size:0.84rem;\">"
-              + route.upstreams.length + " primary" + (route.fallback ? " + 1 fallback" : "")
-              + "</span>";
+            var prefixSpan = document.createElement("span");
+            prefixSpan.className = "mono";
+            prefixSpan.textContent = route.prefix;
+            var countSpan = document.createElement("span");
+            countSpan.className = "route-count";
+            countSpan.textContent = route.upstreams.length + " primary" + (route.fallback ? " + 1 fallback" : "");
+            heading.appendChild(prefixSpan);
+            heading.appendChild(countSpan);
             block.appendChild(heading);
 
             var list = document.createElement("ul");
@@ -982,17 +1059,16 @@
               list.appendChild(renderUpstreamRow(route.fallback));
             }
             block.appendChild(list);
-            upstreamsContainer.appendChild(block);
+            routeNodes.push(block);
           });
+          upstreamsContainer.replaceChildren.apply(upstreamsContainer, routeNodes);
         }
 
         /* Rate limit buckets */
-        bucketsContainer.innerHTML = "";
         if (!snap.rate_buckets || snap.rate_buckets.length === 0) {
-          var emptyB = document.createElement("div");
-          emptyB.className = "state-box";
-          emptyB.textContent = "No active client keys yet. Send a probe request to inspect remaining quota.";
-          bucketsContainer.appendChild(emptyB);
+          bucketsContainer.replaceChildren(
+            makeStateBox("No active client keys yet. Send a probe request to inspect remaining quota.", false)
+          );
         } else {
           var ul = document.createElement("ul");
           ul.className = "bucket-list";
@@ -1000,7 +1076,7 @@
             var li = document.createElement("li");
             li.className = "bucket-row";
             var k = document.createElement("span");
-            k.className = "mono";
+            k.className = "mono bucket-key";
             k.textContent = b.key;
             var q = document.createElement("span");
             q.className = "mono";
@@ -1010,18 +1086,20 @@
             li.appendChild(q);
             ul.appendChild(li);
           });
-          bucketsContainer.appendChild(ul);
+          bucketsContainer.replaceChildren(ul);
         }
 
         /* Recent requests table */
         if (!snap.recent_requests || snap.recent_requests.length === 0) {
           recentTableWrapper.hidden = true;
           recentStateContainer.hidden = false;
-          recentStateContainer.innerHTML = "<div class=\"state-box\">No proxied requests yet. Use the Live Probe Workbench above to send traffic.</div>";
+          recentStateContainer.replaceChildren(
+            makeStateBox("No proxied requests yet. Use the Live Probe Workbench above to send traffic.", false)
+          );
         } else {
           recentStateContainer.hidden = true;
           recentTableWrapper.hidden = false;
-          recentTbody.innerHTML = "";
+          var rows = [];
           snap.recent_requests.forEach(function (r) {
             var tr = document.createElement("tr");
 
@@ -1062,8 +1140,9 @@
             tdNotes.textContent = notes.length > 0 ? notes.join(", ") : "-";
             tr.appendChild(tdNotes);
 
-            recentTbody.appendChild(tr);
+            rows.push(tr);
           });
+          recentTbody.replaceChildren.apply(recentTbody, rows);
         }
 
         lastUpdated.textContent = "Last refresh: " + formatTime(Date.now());
@@ -1080,22 +1159,19 @@
           setPollState(pollingPaused ? "paused" : "live", pollingPaused ? "Polling paused" : "Polling live (3s)");
         } catch (err) {
           setPollState("error", "Status error");
-          var msg = "Failed to load /_aegis/status (" + err.message + "). Verify AegisProxy is running and retry.";
+          cbConfigNote.textContent = "Policy unavailable (status fetch failed)";
+          rlConfigNote.textContent = "Rate limit policy unavailable (status fetch failed)";
+          upstreamsContainer.replaceChildren(
+            makeStateBox("Failed to load upstream health and circuit states (" + err.message + ").", true)
+          );
+          bucketsContainer.replaceChildren(
+            makeStateBox("Failed to load active rate-limit buckets (" + err.message + ").", true)
+          );
           recentTableWrapper.hidden = true;
           recentStateContainer.hidden = false;
-          recentStateContainer.innerHTML = "";
-          var box = document.createElement("div");
-          box.className = "state-box";
-          box.dataset.tone = "error";
-          var txt = document.createElement("span");
-          txt.textContent = msg;
-          var retry = document.createElement("button");
-          retry.type = "button";
-          retry.textContent = "Retry";
-          retry.addEventListener("click", fetchStatus);
-          box.appendChild(txt);
-          box.appendChild(retry);
-          recentStateContainer.appendChild(box);
+          recentStateContainer.replaceChildren(
+            makeStateBox("Failed to load /_aegis/status (" + err.message + "). Verify AegisProxy is running and retry.", true)
+          );
         }
       }
 
@@ -1121,12 +1197,13 @@
       btnRR.addEventListener("click", async function () {
         btnRR.disabled = true;
         var headers = getProbeHeaders();
-        var lines = ["Sending 6 requests to GET /api/v1/ping (key=" + headers["x-api-key"] + ", tokens=" + headers["x-aegis-tokens"] + ")..."];
+        var pingUrl = routeUrl("/ping");
+        var lines = ["Sending 6 requests to GET " + pingUrl + " (key=" + headers["x-api-key"] + ", tokens=" + headers["x-aegis-tokens"] + ")..."];
         setProbeText("loading", lines.join("\n"));
 
         try {
           for (var i = 1; i <= 6; i++) {
-            var res = await fetch("/api/v1/ping", { headers: headers, cache: "no-store" });
+            var res = await fetch(pingUrl, { headers: headers, cache: "no-store" });
             var up = res.headers.get("x-aegis-upstream") || "-";
             var lat = res.headers.get("x-aegis-latency-ms") || "-";
             var fb = res.headers.get("x-aegis-fallback") === "true" ? " [fallback]" : "";
@@ -1154,11 +1231,12 @@
         btnSSE.textContent = "Stop SSE Stream";
         var headers = getProbeHeaders();
         var t0 = performance.now();
-        var lines = ["Opening SSE stream GET /api/v1/stream?chunks=6&interval=220..."];
+        var streamUrl = routeUrl("/stream?chunks=6&interval=220");
+        var lines = ["Opening SSE stream GET " + streamUrl + "..."];
         setProbeText("loading", lines.join("\n"));
 
         try {
-          var res = await fetch("/api/v1/stream?chunks=6&interval=220", {
+          var res = await fetch(streamUrl, {
             headers: headers,
             signal: sseAbort.signal,
             cache: "no-store"
@@ -1213,14 +1291,15 @@
       btnRateLimit.addEventListener("click", async function () {
         btnRateLimit.disabled = true;
         var baseHeaders = getProbeHeaders();
+        var pingUrl = routeUrl("/ping");
         var burstTarget = lastSnapshot ? Math.max(15, lastSnapshot.rate_limit_config.burst + 3) : 15;
-        var lines = ["Firing " + burstTarget + " parallel requests with key=" + baseHeaders["x-api-key"] + " (tokens=" + baseHeaders["x-aegis-tokens"] + ")..."];
+        var lines = ["Firing " + burstTarget + " parallel requests to " + pingUrl + " with key=" + baseHeaders["x-api-key"] + " (tokens=" + baseHeaders["x-aegis-tokens"] + ")..."];
         setProbeText("loading", lines.join("\n"));
 
         try {
           var promises = [];
           for (var i = 0; i < burstTarget; i++) {
-            promises.push(fetch("/api/v1/ping", { headers: baseHeaders, cache: "no-store" }));
+            promises.push(fetch(pingUrl, { headers: baseHeaders, cache: "no-store" }));
           }
           var responses = await Promise.all(promises);
           var okCount = 0;
@@ -1263,17 +1342,19 @@
           : 2;
         var failCalls = cbThreshold * primaryCount;
         var probeKey = "circuit-probe-" + Date.now();
-        var lines = ["Sending " + failCalls + " requests to GET /api/v1/fail (isolated key=" + probeKey + ") to trip primary circuits..."];
+        var failUrl = routeUrl("/fail");
+        var pingUrl = routeUrl("/ping");
+        var lines = ["Sending " + failCalls + " requests to GET " + failUrl + " (isolated key=" + probeKey + ") to trip primary circuits..."];
         setProbeText("loading", lines.join("\n"));
 
         try {
           for (var i = 1; i <= failCalls; i++) {
-            var r = await fetch("/api/v1/fail", { headers: { "x-api-key": probeKey, "x-aegis-tokens": "1" }, cache: "no-store" });
+            var r = await fetch(failUrl, { headers: { "x-api-key": probeKey, "x-aegis-tokens": "1" }, cache: "no-store" });
             var up = r.headers.get("x-aegis-upstream") || "-";
             lines.push("fail #" + i + ": HTTP " + r.status + " from " + up);
             setProbeText("loading", lines.join("\n"));
           }
-          var check = await fetch("/api/v1/ping", { headers: { "x-api-key": probeKey, "x-aegis-tokens": "1" }, cache: "no-store" });
+          var check = await fetch(pingUrl, { headers: { "x-api-key": probeKey, "x-aegis-tokens": "1" }, cache: "no-store" });
           var checkUp = check.headers.get("x-aegis-upstream") || "-";
           var isFb = check.headers.get("x-aegis-fallback") === "true";
           lines.push("Verification GET /api/v1/ping -> HTTP " + check.status + " from " + checkUp + (isFb ? " (FALLBACK ACTIVE)" : " (primary)"));
